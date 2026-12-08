@@ -1,0 +1,54 @@
+name: Build my larp.exe
+
+# Se lanza a mano: pestaña Actions -> "Build my larp.exe" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version de larp a compilar (tag)"
+        required: true
+        default: "v1.2.6-rc.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      # Tu fork: solo para coger el archivo del parche
+      - name: Get my patch
+        uses: actions/checkout@v4
+        with:
+          path: mine
+
+      # El codigo original de larp en la version elegida
+      - name: Get larp source
+        uses: actions/checkout@v4
+        with:
+          repository: larpcity/larp
+          ref: ${{ inputs.version }}
+          path: src
+
+      - name: Apply patch
+        shell: bash
+        working-directory: src
+        run: |
+          git apply --whitespace=nowarn ../mine/larp-reflex-limit-sync-interval.patch
+          git diff --stat
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build larp.exe
+        working-directory: src
+        run: cargo build --release -p larp
+
+      - name: Upload larp.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-${{ inputs.version }}-patched
+          path: src/target/release/larp.exe
+          if-no-files-found: error
