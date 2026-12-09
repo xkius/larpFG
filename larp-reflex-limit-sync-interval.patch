@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index bc8d0d4..bfacc9b 100644
+index 24dd2a9..799ee8e 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
-@@ -1459,7 +1459,7 @@ impl Presenting {
+@@ -1496,7 +1496,7 @@ impl Presenting {
      fn present(&self) {
          let _zone = larp_tracy::zone!("frame generation: swap chain Present");
          // SAFETY: our swap chain, whose current buffer a list on the queue writes.
@@ -12,10 +12,10 @@ index bc8d0d4..bfacc9b 100644
      }
  
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 36df1bc..fad1a71 100644
+index f92cd2b..e5d5b47 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -14528,9 +14528,28 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
+@@ -14616,9 +14616,34 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
      if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
  }
  
@@ -42,11 +42,109 @@ index 36df1bc..fad1a71 100644
 +/// `ALLOW_TEARING` with a non-zero interval).
  pub(crate) fn present_flags() -> DXGI_PRESENT {
 -    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
-+    if sync_interval() == 0 && TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
++    // DXGI refuses `ALLOW_TEARING` on a present in its full-screen state
++    // (`LARP_EXCLUSIVE_FULLSCREEN`), where presents are not held anyway.
++    if sync_interval() == 0 && TEARING.load(Ordering::Relaxed) && !EXCLUSIVE_ON.load(Ordering::Relaxed) {
++        DXGI_PRESENT_ALLOW_TEARING
++    } else {
++        DXGI_PRESENT(0)
++    }
  }
  
  struct Presenter {
-@@ -17207,7 +17226,7 @@ impl Host {
+@@ -14635,6 +14660,75 @@ struct Presenter {
+     meter: Meter,
+ }
+ 
++/// `LARP_EXCLUSIVE_FULLSCREEN=1` (`on`, `true`): the swap chain is put in
++/// DXGI's full-screen state when it is made (`SetFullscreenState`), as
++/// GimzzyLarp does, in place of the borderless window. Off by default. Read
++/// once.
++fn exclusive_asked() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_EXCLUSIVE_FULLSCREEN")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
++    })
++}
++
++/// The swap chain was put in the full-screen state ([`exclusive_asked`]):
++/// it is put back after Alt+Tab and taken out before it goes.
++static EXCLUSIVE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// Presents since the full-screen state was last looked at.
++static EXCLUSIVE_LOOK: AtomicU32 = AtomicU32::new(0);
++
++/// Puts `swap_chain` in the full-screen state and makes its buffers again
++/// at its size, as DXGI asks after the switch. Nothing may hold a back
++/// buffer. Whether the switch was made.
++fn exclusive_enter(swap_chain: &IDXGISwapChain3, width: u32, height: u32, format: DXGI_FORMAT) -> bool {
++    // SAFETY: our swap chain; no back buffer of it is held (the caller's
++    // promise), so its buffers can be made again.
++    unsafe {
++        if let Err(e) = swap_chain.SetFullscreenState(true, None::<&IDXGIOutput>) {
++            tracing::warn!(error = %e, "fullscreen: exclusive (LARP_EXCLUSIVE_FULLSCREEN) refused; the window stays as it is");
++            // Not asked for again: a refusal at each look would stall presents.
++            EXCLUSIVE_ON.store(false, Ordering::Relaxed);
++            return false;
++        }
++        if let Err(e) = swap_chain.ResizeBuffers(buffers(), width, height, format, swap_chain_flags()) {
++            tracing::warn!(error = %e, width, height, "fullscreen: exclusive: the buffers were not made again after the switch");
++        }
++    }
++    crate::hdr::apply_swap_chain(swap_chain, format);
++    EXCLUSIVE_ON.store(true, Ordering::Relaxed);
++    tracing::info!(width, height, "fullscreen: exclusive (LARP_EXCLUSIVE_FULLSCREEN): the swap chain is in DXGI's full-screen state");
++    true
++}
++
++/// Whether the full-screen state was lost (Alt+Tab) and the window is in
++/// front again, so it can be put back. Looks every 30 presents.
++fn exclusive_lost(swap_chain: &IDXGISwapChain3, hwnd: HWND) -> bool {
++    if !EXCLUSIVE_ON.load(Ordering::Relaxed) || EXCLUSIVE_LOOK.fetch_add(1, Ordering::Relaxed) % 30 != 0 {
++        return false;
++    }
++    let mut full = windows::core::BOOL(0);
++    // SAFETY: plain queries of our swap chain and of the foreground window.
++    unsafe {
++        swap_chain.GetFullscreenState(Some(&mut full as *mut _), None).is_ok()
++            && !full.as_bool()
++            && GetForegroundWindow() == hwnd
++    }
++}
++
++impl Drop for Presenter {
++    fn drop(&mut self) {
++        // DXGI must not release a swap chain in its full-screen state.
++        if EXCLUSIVE_ON.load(Ordering::Relaxed) {
++            // SAFETY: our swap chain, taken back to a window before it goes.
++            let _ = unsafe { self.swap_chain.SetFullscreenState(false, None::<&IDXGIOutput>) };
++            // The next swap chain puts itself in the state when it is made.
++            EXCLUSIVE_ON.store(false, Ordering::Relaxed);
++        }
++    }
++}
++
+ /// The profiler's plots (`larp_tracy`), at each present: the frame's
+ /// time and its share of counters, some of which the lines below take
+ /// every second (`Second`) or every five (`Lines`, diagnostics builds).
+@@ -17290,6 +17384,15 @@ impl Host {
+                 }
+             }
+         }
++        // `LARP_EXCLUSIVE_FULLSCREEN`: Alt+Tab takes the swap chain out of
++        // its full-screen state; put it back once the window is in front.
++        if exclusive_lost(&p.swap_chain, p.hwnd) {
++            // As before a resize: nothing of ours still holds a back buffer.
++            settle_now(WHY_SYNC);
++            crate::dlssfg::before_resize();
++            crate::slfg::resizing();
++            exclusive_enter(&p.swap_chain, p.width, p.height, p.format);
++        }
+         // Frame generation shows the frame itself, behind the frames it
+         // generates before it, unless the frame is read back at once.
+         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+@@ -17421,7 +17524,7 @@ impl Host {
                  if streamline {
                      crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                  }
@@ -55,6 +153,30 @@ index 36df1bc..fad1a71 100644
                  if streamline {
                      crate::slfg::after_present();
                  }
+@@ -17557,6 +17660,15 @@ impl Host {
+                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
+             }
+             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
++            // `LARP_EXCLUSIVE_FULLSCREEN`: DXGI's full-screen state in place
++            // of the borderless window (not for a swap chain larger than
++            // the monitor, which it would show at another mode).
++            let exclusive = if exclusive_asked() && oversized {
++                tracing::warn!("fullscreen: exclusive (LARP_EXCLUSIVE_FULLSCREEN) not used: the swap chain is larger than the monitor (set LARP_RESOLUTION to the monitor's size)");
++                false
++            } else {
++                exclusive_asked() && exclusive_enter(&swap_chain, width, height, format)
++            };
+             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
+             // asynchronously via PostMessageW to the window thread so we never deadlock the
+             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+@@ -17566,6 +17678,7 @@ impl Host {
+                 .trim()
+                 .to_ascii_lowercase();
+             match display_mode.as_str() {
++                _ if exclusive => {}
+                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                         Some(hwnd),
 diff --git a/crates/larp-gpu/src/reflex.rs b/crates/larp-gpu/src/reflex.rs
 index d733248..52699aa 100644
 --- a/crates/larp-gpu/src/reflex.rs
@@ -106,7 +228,7 @@ index d733248..52699aa 100644
                  unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
              };
 diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
-index 456dd28..b05cc9c 100644
+index a3ce7bd..cdf1a4b 100644
 --- a/crates/larp-gpu/src/slfg.rs
 +++ b/crates/larp-gpu/src/slfg.rs
 @@ -781,12 +781,12 @@ fn index(frame: u64) -> u32 {
